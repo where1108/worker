@@ -3,6 +3,7 @@ import streamlit as st
 from zhipuai import ZhipuAI
 import chromadb
 from sentence_transformers import SentenceTransformer
+from pypdf import PdfReader # 新增：读取 PDF 的库
 
 # 1. 兼容云端和本地读取 Key
 try:
@@ -15,7 +16,7 @@ except:
 client = ZhipuAI(api_key=api_key)
 
 st.set_page_config(page_title="工人知识助手", page_icon="🤖")
-st.title("🤖 工人知识助手 (本地向量化版)")
+st.title("🤖 工人知识助手 (PDF 解析版)")
 
 # 2. 文本切分函数
 def split_text(text, chunk_size=200, overlap=50):
@@ -26,29 +27,44 @@ def split_text(text, chunk_size=200, overlap=50):
         start += (chunk_size - overlap)
     return chunks
 
-# 3. 初始化本地向量模型（免费、开源）
+# 3. 初始化本地向量模型
 @st.cache_resource
 def load_embedding_model():
-    # 这是一个支持中文的轻量级模型，第一次运行会自动下载
     return SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
 
-# 4. 初始化数据库和文档
-@st.cache_resource
-def init_chroma_db():
-    # 加载本地模型
-    model = load_embedding_model()
-    
-    chroma_client = chromadb.Client()
-    collection = chroma_client.create_collection(name="worker_manual")
-    
+# 4. 网页交互界面：新增 PDF 上传按钮
+uploaded_file = st.file_uploader("请上传你的 PDF 文件（或直接使用默认知识库提问）", type=["pdf"])
+
+if uploaded_file is not None:
+    # 如果上传了 PDF，就读取 PDF
+    st.info(f"已加载文件：{uploaded_file.name}")
+    pdf_reader = PdfReader(uploaded_file)
+    text = ""
+    for page in pdf_reader.pages:
+        # 提取每一页的文字
+        extracted_text = page.extract_text()
+        if extracted_text:
+            text += extracted_text + "\n"
+else:
+    # 如果没传 PDF，还是读取默认的 note.txt
     with open("note.txt", "r", encoding="utf-8") as f:
         text = f.read()
-    chunks = split_text(text)
+
+# 5. 文本切分与建库
+@st.cache_resource(show_spinner=False)
+def init_chroma_db(text_content):
+    model = load_embedding_model()
+    chroma_client = chromadb.Client()
+    # 每次重新建一个集合，防止冲突
+    collection = chroma_client.create_collection(name="worker_manual")
     
-    with st.spinner("正在使用本地模型将文档存入向量数据库..."):
-        # 用本地模型把文本变成向量，完全免费，不限制频率！
-        embeddings = model.encode(chunks).tolist()
+    chunks = split_text(text_content)
+    
+    if len(chunks) == 0:
+        return None, model
         
+    with st.spinner("正在使用本地模型将文档存入向量数据库..."):
+        embeddings = model.encode(chunks).tolist()
         collection.add(
             documents=chunks,
             embeddings=embeddings,
@@ -56,35 +72,32 @@ def init_chroma_db():
         )
     return collection, model
 
-# 初始化数据库和模型
-collection, local_model = init_chroma_db()
-
-# 5. 网页交互界面
-question = st.text_input("请输入你的问题：")
-
-if question:
-    with st.spinner("正在资料库中搜索相关段落..."):
-        # 用本地模型把“问题”变成向量
-        q_embedding = local_model.encode([question]).tolist()[0]
-        
-        # 去数据库里找最相关的 2 段话
-        results = collection.query(
-            query_embeddings=[q_embedding],
-            n_results=2
-        )
-        
-        retrieved_chunks = results['documents'][0]
-        context = "\n\n".join(retrieved_chunks)
-        
-        with st.expander("查看 AI 检索到的参考资料"):
-            st.write(context)
+# 只有有文本才建库
+if text.strip():
+    collection, local_model = init_chroma_db(text)
+    
+    # 6. 提问区
+    question = st.text_input("请输入你的问题：")
+    
+    if question:
+        with st.spinner("正在资料库中搜索相关段落..."):
+            q_embedding = local_model.encode([question]).tolist()[0]
+            results = collection.query(
+                query_embeddings=[q_embedding],
+                n_results=3 # 多找一段，信息更全
+            )
             
-    with st.spinner("AI 正在思考中..."):
-        # 对话依然使用免费的 glm-4-flash
-        prompt = f"根据以下资料片段回答问题。如果资料中没有答案，请说不知道。\n资料：\n{context}\n问题：{question}"
-        response = client.chat.completions.create(
-            model="glm-4-flash",
-            messages=[{"role": "user", "content": prompt}],
-        )
-        st.success("AI 回答：")
-        st.write(response.choices[0].message.content)
+            retrieved_chunks = results['documents'][0]
+            context = "\n\n".join(retrieved_chunks)
+            
+            with st.expander("查看 AI 检索到的参考资料"):
+                st.write(context)
+                
+        with st.spinner("AI 正在思考中..."):
+            prompt = f"根据以下资料片段回答问题。如果资料中没有答案，请说不知道。\n资料：\n{context}\n问题：{question}"
+            response = client.chat.completions.create(
+                model="glm-4-flash",
+                messages=[{"role": "user", "content": prompt}],
+            )
+            st.success("AI 回答：")
+            st.write(response.choices[0].message.content)

@@ -1,6 +1,6 @@
 streamlit
 zhipuai
 python-dotenv
-sniffio
 chromadb
 sentence-transformers
+pypdf
